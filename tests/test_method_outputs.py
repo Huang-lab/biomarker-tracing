@@ -17,6 +17,7 @@ import os
 import subprocess
 import sys
 
+import numpy as np
 import pandas as pd
 import pytest
 import yaml
@@ -89,8 +90,8 @@ def check_against_expected(method, save_path, output_file, sort_by, rtol=1e-6, a
 
 
 def sort_rows(df, sort_by):
-    """Put rows in a fixed order so that row order alone never fails a comparison."""
-    return (df.sort_values(sort_by) if sort_by else df).reset_index(drop=True)
+    """Put rows in a fixed, stable order so that row order alone never fails a comparison."""
+    return (df.sort_values(sort_by, kind="mergesort") if sort_by else df).reset_index(drop=True)
 
 
 def significant_cell_types(method, save_path):
@@ -140,19 +141,47 @@ def test_random_forest(tmp_path, check_significant):
     run_method("random_forest", tmp_path)
     check_significant("random_forest", tmp_path)
     # Tree building differs across platforms and library builds even with a fixed seed (CI on linux-x86 and macOS-arm
-    # with the same scikit-learn give scores 10-30% apart), so exact values are not portable. Check the same rows and
-    # the same ordering of importances instead (Spearman 0.993 between those two platforms).
+    # with the same scikit-learn give scores 10-30% apart), so exact values are not portable. Check row keys, finiteness,
+    # portable location/scale bounds, rank correlation (row-level and per-cell-type mean), top-hit retention, and full-fit outputs.
     path = os.path.join(tmp_path, "permute_importance_scores.tsv")
     if UPDATE:
         check_against_expected("random_forest", tmp_path, "permute_importance_scores.tsv", sort_by=["fold", "cell_tissue"])
         return
     key = ["fold", "cell_tissue"]
     new = sort_rows(pd.read_csv(path, sep="\t"), key)
-    expected = sort_rows(pd.read_csv(os.path.join(EXPECTED_DIR, "random_forest", "permute_importance_scores.tsv"),
-                                     sep="\t"), key)
+    expected_dir = os.path.join(EXPECTED_DIR, "random_forest")
+    expected = sort_rows(pd.read_csv(os.path.join(expected_dir, "permute_importance_scores.tsv"), sep="\t"), key)
     pd.testing.assert_frame_equal(new[key], expected[key])
+    assert np.isfinite(new["score"].to_numpy(dtype=float)).all(), "permutation importances contain NaN or infinite scores"
+
+    med_diff = abs(float(new["score"].median()) - float(expected["score"].median()))
+    assert med_diff <= 5e-4, f"permutation importance median shifted by {med_diff:.3g} (> 5e-4)"
+    std_ratio = float(new["score"].std()) / float(expected["score"].std())
+    assert 0.5 <= std_ratio <= 2.0, f"permutation importance spread changed by {std_ratio:.3g}x (expected 0.5x..2.0x)"
+
     rho = new.score.corr(expected.score, method="spearman")
     assert rho >= 0.95, f"permutation importances no longer rank like the expected ones (Spearman {rho:.3f})"
+    new_mean = new.groupby("cell_tissue")["score"].mean().sort_index()
+    exp_mean = expected.groupby("cell_tissue")["score"].mean().sort_index()
+    rho_cell = new_mean.corr(exp_mean, method="spearman")
+    assert rho_cell >= 0.95, f"per-cell-type mean importances no longer rank like expected (Spearman {rho_cell:.3f})"
+
+    expected_selected, _ = significant_cell_types("random_forest", expected_dir)
+    new_selected, _ = significant_cell_types("random_forest", tmp_path)
+    assert 1 <= len(new_selected) <= 10, f"unexpected number of significant cell types: {len(new_selected)}"
+    top5 = set(new_mean.nlargest(5).index)
+    assert expected_selected <= top5, f"expected hits {sorted(expected_selected)} fell out of top 5 {sorted(top5)}"
+    assert new_selected & expected_selected, f"selected hits {sorted(new_selected)} share none of {sorted(expected_selected)}"
+
+    coef_path = os.path.join(tmp_path, "coef_random_forest.tsv")
+    model_path = os.path.join(tmp_path, "random_forest_model.pkl")
+    assert os.path.isfile(coef_path), "random_forest did not write coef_random_forest.tsv"
+    assert os.path.isfile(model_path) and os.path.getsize(model_path) > 0, "random_forest did not write random_forest_model.pkl"
+    coef_df = pd.read_csv(coef_path, sep="\t")
+    assert set(coef_df["cell_tissue"]) == set(expected["cell_tissue"]) and len(coef_df) == expected["cell_tissue"].nunique()
+    imp = coef_df["tree_feature_importance"].to_numpy(dtype=float)
+    assert np.isfinite(imp).all() and (imp >= 0).all(), "impurity importances must be finite and non-negative"
+    assert np.isclose(imp.sum(), 1.0, atol=1e-5), f"impurity importances sum to {imp.sum():.6f}, expected 1.0"
 
 
 def test_stability_selection(tmp_path, check_significant):
