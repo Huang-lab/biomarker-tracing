@@ -60,6 +60,8 @@ def main(args):
     os.makedirs(args.save_path, exist_ok=True)
     T, S, M = collect(args.results_dir, args.stat_col, args.sig_col)
     n_dis, n_ct = T.shape
+    if n_dis == 0 or n_ct == 0:
+        raise ValueError(f"No valid univar_regression_results.tsv files found in {args.results_dir}")
     logging.info(f"Collected {n_dis} diseases x {n_ct} cell types")
     if n_dis < args.min_diseases:
         logging.warning(f"Only {n_dis} diseases: the per-cell-type baseline across diseases is unreliable "
@@ -70,11 +72,13 @@ def main(args):
 
     # Per-cell-type recurrence and robust baseline across diseases
     sig_mask = S <= args.thres
+    n_per_ct = T.notna().sum(axis=0)
     med = T.median(axis=0)
-    mad = (T - med).abs().median(axis=0) * 1.4826
-    mad = mad.replace(0, np.nan).fillna(T.std(axis=0))
+    raw_mad = (T - med).abs().median(axis=0) * 1.4826
+    used_mad = raw_mad > 0
+    mad = raw_mad.where(used_mad, np.nan).fillna(T.std(axis=0))
     rec = pd.DataFrame({
-        "n_diseases": T.notna().sum(axis=0),
+        "n_diseases": n_per_ct,
         "n_sig": sig_mask.sum(axis=0),
         "frac_sig": sig_mask.mean(axis=0),
         "median_t": med,
@@ -94,8 +98,24 @@ def main(args):
         long = long.merge(melt(M.reindex(index=T.index, columns=T.columns), "pval_maxT_one_side"),
                           on=["disease", "cell_tissue"], how="left")
     long = long.dropna(subset=["t"])
-    long["specificity_z"] = (long["t"] - long["cell_tissue"].map(med)) / long["cell_tissue"].map(mad)
-    long["specificity_p"] = stats.norm.sf(long["specificity_z"])
+    ct_mad = long["cell_tissue"].map(mad)
+    ct_n = long["cell_tissue"].map(n_per_ct).astype(float)
+    ct_used_mad = long["cell_tissue"].map(used_mad).astype(bool)
+    valid_scale = np.isfinite(ct_mad) & (ct_mad > 0) & (ct_n >= 2)
+    long["specificity_z"] = np.where(
+        valid_scale,
+        (long["t"] - long["cell_tissue"].map(med)) / ct_mad,
+        0.0,
+    )
+    # Calibrate specificity_z against finite-sample median/MAD estimation noise across D = ct_n diseases:
+    # Basu numerator SD sqrt(1 + (pi/2 - 2)/D), Rousseeuw-Croux MAD consistency D / (D - 0.8),
+    # and 36.75% Gaussian efficiency of MAD -> effective Student-t df = 0.3675 * (D - 1) (or D - 1 for SD fallback).
+    safe_n = np.maximum(ct_n, 2.0)
+    num_sd = np.where(valid_scale, np.sqrt(np.maximum(1e-12, 1.0 + (np.pi / 2.0 - 2.0) / safe_n)), 1.0)
+    b_d = np.where(valid_scale & ct_used_mad, safe_n / (safe_n - 0.8), 1.0)
+    df_eff = np.where(valid_scale & ct_used_mad, 0.3675 * (safe_n - 1.0), safe_n - 1.0)
+    t_cal = (long["specificity_z"] / b_d) / num_sd
+    long["specificity_p"] = np.where(valid_scale, stats.t.sf(t_cal, df=df_eff), 1.0)
     long["specificity_fdr"] = multipletests(long["specificity_p"], method="fdr_bh")[1]
     long["sig_within_disease"] = long[args.sig_col] <= args.thres
     long["generic_cell_type"] = long["cell_tissue"].map(rec["generic"]).astype(bool)

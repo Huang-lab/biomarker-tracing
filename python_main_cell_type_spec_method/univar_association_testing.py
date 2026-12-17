@@ -34,7 +34,7 @@ import os, json
 import numpy as np
 import pandas as pd
 from scipy.stats import norm, shapiro, t
-import statsmodels.formula.api as smf
+import statsmodels.api as sm
 from statsmodels.stats.multitest import multipletests
 
 from sklearn.preprocessing import StandardScaler
@@ -195,10 +195,12 @@ def univariate_testing(args, atlas_smal, prot_spec_final, covar_df=None):
         result_df_ct = result_df[all_cols].dropna()
 
         covariates = covar_cols
-        formula = args.output_label + " ~ " + " + ".join([indep_var] + covariates)
+        exog = result_df_ct[[indep_var] + covariates].astype(float).copy()
+        exog.insert(0, "Intercept", 1.0)
+        endog = result_df_ct[args.output_label].astype(float)
 
-        # Linear regression
-        model = smf.ols(formula, data=result_df_ct).fit()
+        # Linear regression (direct design matrix avoids Patsy syntax errors on -log10(pval) or punctuation in names)
+        model = sm.OLS(endog, exog).fit()
         with open(f"{args.save_path}/model_summary.txt", "a") as f:
             f.write(f"Linear model for {old_ct}\n")
             f.write(model.summary().as_text())
@@ -326,7 +328,7 @@ def main(args):
         if "gene" in covar_df.columns: covar_df = covar_df.set_index("gene")
     covar_df_more = compute_covariates(args, atlas_smal)
     if covar_df is None and covar_df_more is None: pass
-    else: covar_df = pd.concat([covar_df, covar_df_more], axis=1).fillna(0.0)
+    else: covar_df = pd.concat([covar_df, covar_df_more], axis=1)
 
     # Convert some argument values to bool
     args.abs_hr = args.abs_hr == 1
