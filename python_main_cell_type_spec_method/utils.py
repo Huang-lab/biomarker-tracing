@@ -130,7 +130,8 @@ def load_prot_data(base_path: str, disease: str, atlas: pd.DataFrame):
     risk_sm = risk.split("[")[0]
     # A protein's model can fail (mostly rare diseases): its effect is then blank, and its P_value is
     # missing too. Such proteins carry no information, so drop them instead of failing the whole disease.
-    prot_df[risk_sm] = pd.to_numeric(prot_df[risk].astype(str).str.split(" ").str[0], errors="coerce")
+    risk_str = prot_df[risk].astype("string")
+    prot_df[risk_sm] = pd.to_numeric(risk_str.str.split(" ").str[0], errors="coerce")
     no_estimate = ~np.isfinite(prot_df[risk_sm]) | (prot_df[risk_sm] <= 0) | prot_df["P_value"].isna()
     if no_estimate.any():
         logging.warning(f"{disease}: dropping {int(no_estimate.sum())} of {len(prot_df)} proteins "
@@ -140,7 +141,7 @@ def load_prot_data(base_path: str, disease: str, atlas: pd.DataFrame):
 
     # Standard error of the log effect, recovered from the 95% CI ("1.74 [1.70-1.79]").
     # prep_data uses it to get a z-score when P_value has underflowed to 0.
-    ci = prot_df[risk].str.extract(r"\[\s*([0-9.eE+]+)\s*-\s*([0-9.eE+]+)\s*\]").astype(float)
+    ci = prot_df[risk].astype("string").str.extract(r"\[\s*([0-9.eE+]+)\s*-\s*([0-9.eE+]+)\s*\]").astype(float)
     prot_df[f"log{risk_sm}_se"] = (np.log(ci[1]) - np.log(ci[0])) / (2 * stats.norm.isf(0.025))
 
     # prot_spec_id contains some genes with duplicate gene ID
@@ -166,7 +167,7 @@ def load_prot_data(base_path: str, disease: str, atlas: pd.DataFrame):
     prot_spec_id["gene_name_single"] = prot_spec_id["gene_name"].apply(lambda x: x.split("_")[0] if "_" in x else x)
     prot_spec_id = prot_spec_id.merge(gene_name_pairs, on='gene_name_single', how='left', suffixes=('', '_small'))
     prot_spec_id['gene'] = prot_spec_id['gene'].fillna(prot_spec_id['gene_small'])
-    prot_spec_id.drop(columns=['gene_small', "gene_name_single"], inplace=True)
+    prot_spec_id = prot_spec_id.drop(columns=["gene_small", "gene_name_single"])
 
     # After all the mappings, NPPB and NTproBNP has the same ENSG. Retain the one with the smaller pval
     # Only when both are present (a disease can lack either, e.g. after proteins without an estimate are dropped).
