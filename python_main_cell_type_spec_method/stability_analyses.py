@@ -87,6 +87,7 @@ def train(args, atlas_smal_merged: pd.DataFrame, prot_spec_final: pd.DataFrame):
             f"coefficient above a penalty of about {alpha_max:.3g}. Rescale the inputs (--ztransform_type 1 z-scores each "
             f"cell type) or move the penalty grid; nothing was written."
         )
+    os.makedirs(args.save_path, exist_ok=True)
     lambdas = [f"{i:.4f}" for i in lambda_array]
     logging.info(scores)
     score_df = pd.DataFrame(scores, columns=lambdas)
@@ -105,13 +106,7 @@ def train(args, atlas_smal_merged: pd.DataFrame, prot_spec_final: pd.DataFrame):
 
 
 def main(args):
-
-    # Save the arguments
-    os.makedirs(args.save_path, exist_ok=True)
-    args_dict = vars(args)
-    with open(f"{args.save_path}/cmd_args.json", "w") as json_file:
-        json.dump(args_dict, json_file, indent=4)
-
+    args_dict = dict(vars(args))
     args.abs_hr = args.abs_hr == 1
 
     # Load in the atlas data
@@ -123,10 +118,14 @@ def main(args):
     # Ensembl IDs and is read directly; otherwise it is UK Biobank Phenome-Proteome
     # and goes through load_prot_data. A failure in either is raised, not swallowed.
     prot_spec_final = load_sumstats(args.prot_data_path, args.disease, atlas_smal)
-    prot_spec_final.to_csv(f"{args.save_path}/prot_spec_final.tsv", sep="\t", index=False)
 
-    # Train
+    # Train before writing provenance files so an aborted run leaves no misleading cmd_args.json behind
     train(args, atlas_smal, prot_spec_final)
+
+    os.makedirs(args.save_path, exist_ok=True)
+    with open(f"{args.save_path}/cmd_args.json", "w") as json_file:
+        json.dump(args_dict, json_file, indent=4)
+    prot_spec_final.to_csv(f"{args.save_path}/prot_spec_final.tsv", sep="\t", index=False)
     
 
 if __name__ == "__main__":

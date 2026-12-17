@@ -21,7 +21,7 @@ Execution mode is picked via the YAML config's `execution.mode`:
 Usage:
     python pipelines/pipeline_univar_to_multivar.py --yml_file pipeline_yml/univar_multivar_sample.yml
 """
-import argparse, yaml, os, subprocess, logging
+import argparse, yaml, os, subprocess, sys, logging
 import pandas as pd
 from utils import submit_job_and_wait
 
@@ -106,6 +106,7 @@ def main(args):
     else: save_path_suffix = config['inputs']["save_path_suffix"]
     base_save_path = f"{config['inputs']['save_path']}{save_path_suffix}"
     os.makedirs(base_save_path, exist_ok=True)
+    failed_steps = []
 
     # Optional: per-protein pleiotropy scores computed once from ALL diseases in the sumstats
     # folder (leave-one-chapter-out). They are then passed to the univariate step as a
@@ -116,7 +117,7 @@ def main(args):
     if pleio_cfg.get("run", 0) == 1:
         pleio_dir = pleio_cfg.get("save_dir") or f"{base_save_path}/{config['inputs']['disease_folder_name']}/pleiotropy_scores"
         logger.info(f">>> Computing pleiotropy scores into {pleio_dir}")
-        command = ["python", "python_main_cell_type_spec_method/pleiotropy_score.py",
+        command = [sys.executable, "python_main_cell_type_spec_method/pleiotropy_score.py",
                    "--prot_data_path", base_path,
                    "--atlas_smal_path", config['inputs']['atlas_smal_path'],
                    "--save_path", pleio_dir,
@@ -125,6 +126,7 @@ def main(args):
         result = subprocess.run(command)
         if result.returncode != 0:
             logger.error(f">>> pleiotropy_score.py failed (exit code {result.returncode}); continuing without it")
+            failed_steps.append("pleiotropy_score")
             pleio_dir = None
     elif pleio_cfg.get("save_dir"):
         pleio_dir = pleio_cfg["save_dir"]   # precomputed scores
@@ -179,10 +181,12 @@ def main(args):
                     "--covar_gini", str(config['univariate']['covar_gini']),
                     "--ztransform_type", str(config['univariate']['ztransform_type'])
                 ] + perm_args
-                command = ["python", "python_main_cell_type_spec_method/univar_association_testing.py"] + sub_args
+                command = [sys.executable, "python_main_cell_type_spec_method/univar_association_testing.py"] + sub_args
                 result = subprocess.run(command)
                 if result.returncode != 0:
                     logger.error(f">>> Something went wrong for univariate regression! (exit code {result.returncode})")
+                    failed_steps.append(f"univariate:{dis_name}")
+                    continue
             else:
                 sub_args = [
                     "--atlas_smal_path", config['inputs']['atlas_smal_path'],
@@ -197,12 +201,14 @@ def main(args):
                     "--covar_gini", str(config['univariate']['covar_gini']),
                     "--ztransform_type", str(config['univariate']['ztransform_type'])
                 ] + perm_args
-                command = ["python", config['constants']["univar_script_path"]] + sub_args
+                command = [sys.executable, config['constants']["univar_script_path"]] + sub_args
                 try:
                     submit_job_and_wait(command, wait_time=10)
                 except Exception as e:
-                    # Something wrong with the run, then continue
+                    # Do not fall through to univar_top_features, which could pick up stale results on disk
                     logger.error(f">>> Something went wrong for univariate regression! Error log: {e}")
+                    failed_steps.append(f"univariate:{dis_name}")
+                    continue
 
             # Extract the atlas_smal from the significant features found by univariate
             logger.info(">>> Extract significant features from univariate regression...")
@@ -237,8 +243,9 @@ def main(args):
                     "--ztransform_type", str(config['elasticnet_kfold']['ztransform_type']),
                     "--pos_coef", str(config['elasticnet_kfold']['pos_coef'])
                 ]
-                command = ["python", "python_main_cell_type_spec_method/elastic_kfold_ver2.py"] + sub_args
-                run_step(command, "elasticnet", dis_name)
+                command = [sys.executable, "python_main_cell_type_spec_method/elastic_kfold_ver2.py"] + sub_args
+                if not run_step(command, "elasticnet", dis_name):
+                    failed_steps.append(f"elasticnet:{dis_name}")
             else:
                 sub_args = [
                     "--atlas_smal_path", new_atlas_smal,
@@ -255,8 +262,9 @@ def main(args):
                     "--ztransform_type", str(config['elasticnet_kfold']['ztransform_type']),
                     "--pos_coef", str(config['elasticnet_kfold']['pos_coef'])
                 ]
-                command = ["python", config['constants']["enet_script_path"]] + sub_args
-                run_step(command, "elasticnet", dis_name)
+                command = [sys.executable, config['constants']["enet_script_path"]] + sub_args
+                if not run_step(command, "elasticnet", dis_name):
+                    failed_steps.append(f"elasticnet:{dis_name}")
 
         # Run Lasso stability selection
         if (config["stability_selection"]["run"] == 1):
@@ -276,8 +284,9 @@ def main(args):
                     "--thres", str(config['stability_selection']['thres']),
                     "--ztransform_type", str(config['stability_selection']['ztransform_type'])
                 ]
-                command = ["python", "python_main_cell_type_spec_method/stability_analyses.py"] + sub_args
-                run_step(command, "stability selection", dis_name)
+                command = [sys.executable, "python_main_cell_type_spec_method/stability_analyses.py"] + sub_args
+                if not run_step(command, "stability selection", dis_name):
+                    failed_steps.append(f"stability_selection:{dis_name}")
             else:
                 sub_args = [
                     "--atlas_smal_path", new_atlas_smal,
@@ -291,8 +300,9 @@ def main(args):
                     "--thres", str(config['stability_selection']['thres']),
                     "--ztransform_type", str(config['stability_selection']['ztransform_type'])
                 ]
-                command = ["python", config['constants']["stab_sele_script_path"]] + sub_args
-                run_step(command, "stability selection", dis_name)
+                command = [sys.executable, config['constants']["stab_sele_script_path"]] + sub_args
+                if not run_step(command, "stability selection", dis_name):
+                    failed_steps.append(f"stability_selection:{dis_name}")
 
         # Run random forests
         if (config["random_forest"]["run"] == 1):
@@ -318,8 +328,9 @@ def main(args):
                     "--n_permute_repeat", str(config['random_forest']['n_permute_repeat']),
                     "--ztransform_type", str(config['random_forest']['ztransform_type'])
                 ]
-                command = ["python", "python_main_cell_type_spec_method/tree_based_methods.py"] + sub_args
-                run_step(command, "random forest", dis_name)
+                command = [sys.executable, "python_main_cell_type_spec_method/tree_based_methods.py"] + sub_args
+                if not run_step(command, "random forest", dis_name):
+                    failed_steps.append(f"random_forest:{dis_name}")
             else:
                 sub_args = [
                     "--atlas_smal_path", new_atlas_smal,
@@ -339,8 +350,9 @@ def main(args):
                     "--n_permute_repeat", str(config['random_forest']['n_permute_repeat']),
                     "--ztransform_type", str(config['random_forest']['ztransform_type'])
                 ]
-                command = ["python", config['constants']["rf_script_path"]] + sub_args
-                run_step(command, "random forest", dis_name)
+                command = [sys.executable, config['constants']["rf_script_path"]] + sub_args
+                if not run_step(command, "random forest", dis_name):
+                    failed_steps.append(f"random_forest:{dis_name}")
 
     # Cross-disease summary: separate disease-specific cell-type hits from cell types that are
     # significant for most diseases. Only meaningful when many diseases were run.
@@ -349,7 +361,7 @@ def main(args):
         results_dir = f"{base_save_path}/{config['inputs']['disease_folder_name']}/{METHOD_SUBDIR['univariate']}"
         cd_save = f"{base_save_path}/{config['inputs']['disease_folder_name']}/cross_disease_summary"
         logger.info(f">>> Running cross-disease summary into {cd_save}")
-        command = ["python", "pipelines/cross_disease_summary.py",
+        command = [sys.executable, "pipelines/cross_disease_summary.py",
                    "--results_dir", results_dir,
                    "--save_path", cd_save,
                    "--sig_col", str(cd_cfg.get("sig_col", config["univar_to_multivar"]["column_to_choose"])),
@@ -359,6 +371,11 @@ def main(args):
         result = subprocess.run(command)
         if result.returncode != 0:
             logger.error(f">>> cross_disease_summary.py failed (exit code {result.returncode})")
+            failed_steps.append("cross_disease_summary")
+
+    if failed_steps:
+        logger.error(f">>> Pipeline completed with {len(failed_steps)} failed step(s): {', '.join(failed_steps)}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
